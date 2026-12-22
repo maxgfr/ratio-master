@@ -1434,4 +1434,7 @@ main() {
     run_announce_loop
 }
 
-main "$@"
+# Not when the tests read the functions of this file
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    main "$@"
+fi

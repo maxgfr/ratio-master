@@ -216,94 +216,35 @@ FIXTURES="$BATS_TEST_DIRNAME/fixtures"
 # FORMAT SIZE FUNCTION
 ################################################################################
 
+# Calls a function of the script itself (the script runs nothing when sourced)
+call() {
+    run bash -c 'source "$1"; shift; "$@"' _ "$SCRIPT" "$@"
+}
+
 @test "format_size handles bytes" {
-    run bash -c "
-        format_size() {
-            local bytes=\$1
-            if [[ \$bytes -lt 1024 ]]; then echo \"\${bytes} B\"; return; fi
-            awk -v b=\"\$bytes\" 'BEGIN {
-                split(\"KB MB GB TB\", units, \" \")
-                val = b; idx = 0
-                while (val >= 1024 && idx < 3) { val = val / 1024; idx++ }
-                if (val == int(val)) { printf \"%d %s\n\", val, units[idx] }
-                else { printf \"%.1f %s\n\", val, units[idx] }
-            }'
-        }
-        format_size 512
-    "
+    call format_size 512
+    [ "$status" -eq 0 ]
     [[ "$output" == "512 B" ]]
 }
 
 @test "format_size handles kilobytes" {
-    run bash -c "
-        format_size() {
-            local bytes=\$1
-            if [[ \$bytes -lt 1024 ]]; then echo \"\${bytes} B\"; return; fi
-            awk -v b=\"\$bytes\" 'BEGIN {
-                split(\"KB MB GB TB\", units, \" \")
-                val = b; idx = 0
-                while (val >= 1024 && idx < 3) { val = val / 1024; idx++ }
-                if (val == int(val)) { printf \"%d %s\n\", val, units[idx] }
-                else { printf \"%.1f %s\n\", val, units[idx] }
-            }'
-        }
-        format_size 1024
-    "
+    call format_size 1024
     [[ "$output" == "1 KB" ]]
 }
 
 @test "format_size handles decimal precision" {
     # The script runs with LC_ALL=C (decimal point, not comma)
-    run env LC_ALL=C bash -c "
-        format_size() {
-            local bytes=\$1
-            if [[ \$bytes -lt 1024 ]]; then echo \"\${bytes} B\"; return; fi
-            awk -v b=\"\$bytes\" 'BEGIN {
-                split(\"KB MB GB TB\", units, \" \")
-                val = b; idx = 0
-                while (val >= 1024 && idx < 3) { val = val / 1024; idx++ }
-                if (val == int(val)) { printf \"%d %s\n\", val, units[idx] }
-                else { printf \"%.1f %s\n\", val, units[idx] }
-            }'
-        }
-        format_size 1536
-    "
+    call format_size 1536
     [[ "$output" == "1.5 KB" ]]
 }
 
 @test "format_size handles megabytes" {
-    run bash -c "
-        format_size() {
-            local bytes=\$1
-            if [[ \$bytes -lt 1024 ]]; then echo \"\${bytes} B\"; return; fi
-            awk -v b=\"\$bytes\" 'BEGIN {
-                split(\"KB MB GB TB\", units, \" \")
-                val = b; idx = 0
-                while (val >= 1024 && idx < 3) { val = val / 1024; idx++ }
-                if (val == int(val)) { printf \"%d %s\n\", val, units[idx] }
-                else { printf \"%.1f %s\n\", val, units[idx] }
-            }'
-        }
-        format_size 5242880
-    "
+    call format_size 5242880
     [[ "$output" == "5 MB" ]]
 }
 
 @test "format_size handles gigabytes" {
-    run bash -c "
-        format_size() {
-            local bytes=\$1
-            if [[ \$bytes -lt 1024 ]]; then echo \"\${bytes} B\"; return; fi
-            awk -v b=\"\$bytes\" 'BEGIN {
-                split(\"KB MB GB TB\", units, \" \")
-                val = b; idx = 0
-                while (val >= 1024 && idx < 3) { val = val / 1024; idx++ }
-                if (val == int(val)) { printf \"%d %s\n\", val, units[idx] }
-                else { printf \"%.1f %s\n\", val, units[idx] }
-            }'
-        }
-        format_size 10737418240
-    "
+    call format_size 10737418240
     [[ "$output" == "10 GB" ]]
 }
 
