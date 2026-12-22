@@ -53,7 +53,9 @@ LAST_ANNOUNCE_TIME=0      # epoch of last successful announce
 readonly MIN_ANNOUNCE_INTERVAL=30  # never announce more often, whatever the tracker says
 ANNOUNCE_RESULT=""        # OK | TRACKER_ERROR:<reason> | HTTP_ERROR:<code> | NETWORK_ERROR | INVALID_ANSWER
 ANNOUNCE_ACCEPTED=false   # true once the tracker accepted an announce
-ANNOUNCE_TMPFILE=""       # tracker answer being read
+ANNOUNCE_UPLOADED=0       # upload value sent with the last announce
+REPORTED_UPLOADED=0       # upload value of the last announce the tracker accepted
+WORK_DIR=""               # temporary files of this run, removed on exit
 
 # Respect the NO_COLOR standard (https://no-color.org/)
 # Capture env var BEFORE replacing it with our internal variable
@@ -70,6 +72,10 @@ TORRENT_PIECES=""
 TORRENT_PIECE_LENGTH=""
 TORRENT_TRACKER=""
 TORRENT_COMMENT=""
+INFO_START=0              # offset and length of the info dict in the file
+INFO_LENGTH=0
+TRACKER_SHOWN=""          # tracker URL with its passkey hidden, for display
+TRACKER_SECRETS=()        # the parts hidden
 
 # Peer listener state
 LISTENER_PID=""
@@ -161,8 +167,92 @@ get_dns_name() {
     fi
 }
 
+# host[:port] of the tracker, without the user:password some URLs carry
+get_tracker_authority() {
+    local authority="${TORRENT_TRACKER#*://}"
+    authority="${authority%%[/?#]*}"
+    echo "${authority##*@}"
+}
+
 get_tracker_host() {
-    echo "$TORRENT_TRACKER" | sed -E 's|^[a-z]+://([^/:]+).*|\1|'
+    local authority
+    authority=$(get_tracker_authority)
+    if [[ "$authority" == "["* ]]; then
+        echo "${authority%%]*}]"  # IPv6
+    else
+        echo "${authority%%:*}"
+    fi
+}
+
+################################################################################
+# PASSKEYS
+################################################################################
+
+# A private tracker's URL holds the user's passkey, in its path or its query.
+# Sets TRACKER_SHOWN to the URL with every part that could be one hidden, and
+# TRACKER_SECRETS to those parts.
+hide_passkey() {
+    TRACKER_SHOWN="" TRACKER_SECRETS=()
+    [[ -n "$TORRENT_TRACKER" ]] || return 0
+
+    local scheme="" rest="$TORRENT_TRACKER" query="" path="" part shown=""
+    if [[ "$rest" == *://* ]]; then
+        scheme="${rest%%://*}://"
+        rest="${rest#*://}"
+    fi
+    rest="${rest%%#*}"
+    if [[ "$rest" == *"?"* ]]; then
+        query="${rest#*\?}"
+        rest="${rest%%\?*}"
+    fi
+    if [[ "$rest" == */* ]]; then
+        path="${rest#*/}/"
+        rest="${rest%%/*}"
+    fi
+    if [[ "$rest" == *@* ]]; then
+        part="${rest%@*}"
+        TRACKER_SECRETS+=("$part" "${part%%:*}" "${part#*:}")
+        rest="***@${rest##*@}"
+    fi
+
+    # Only the usual words of a tracker's path are known not to be a passkey
+    while [[ -n "$path" ]]; do
+        part="${path%%/*}"
+        path="${path#*/}"
+        case "$(printf '%s' "$part" | tr '[:upper:]' '[:lower:]')" in
+            ""|announce|announce.php|ann|scrape|tracker|tracker.php|bt) ;;
+            *) TRACKER_SECRETS+=("$part"); part="***" ;;
+        esac
+        shown+="/${part}"
+    done
+
+    if [[ -n "$query" ]]; then
+        shown+="?"
+        query+="&"
+        while [[ -n "$query" ]]; do
+            part="${query%%&*}"
+            query="${query#*&}"
+            if [[ "$part" == *=* ]]; then
+                TRACKER_SECRETS+=("${part#*=}")
+                part="${part%%=*}=***"
+            elif [[ -n "$part" ]]; then
+                TRACKER_SECRETS+=("$part")
+                part="***"
+            fi
+            shown+="${part}${query:+&}"
+        done
+    fi
+    TRACKER_SHOWN="${scheme}${rest}${shown}"
+}
+
+# A text from the torrent or the tracker, with the passkey hidden if it repeats it
+redact() {
+    local text="$1" secret
+    for secret in ${TRACKER_SECRETS[@]+"${TRACKER_SECRETS[@]}"}; do
+        # Shorter ones are not passkeys, and would hide parts of ordinary words
+        [[ ${#secret} -ge 4 ]] && text="${text//"$secret"/***}"
+    done
+    printf '%s' "$text"
 }
 
 # After a network error with the system resolver, look at what it returns
@@ -172,7 +262,7 @@ check_system_dns() {
         return 0
     fi
     local tracker_root trace
-    tracker_root=$(echo "$TORRENT_TRACKER" | sed -E 's|^([a-z]+://[^/]+).*|\1|')
+    tracker_root="${TORRENT_TRACKER%%://*}://$(get_tracker_authority)"
     trace=$(curl -sv --max-time 5 -o /dev/null "${tracker_root}/" 2>&1) || true
 
     # "*   Trying [::1]:443..." or "*   Trying 127.0.0.1:443..."
@@ -229,7 +319,10 @@ cleanup() {
         rm -rf "$LISTENER_TMPDIR"
         LISTENER_TMPDIR=""
     fi
-    [[ -n "$ANNOUNCE_TMPFILE" ]] && rm -f "$ANNOUNCE_TMPFILE"
+    if [[ -n "$WORK_DIR" ]]; then
+        rm -rf "$WORK_DIR"
+        WORK_DIR=""
+    fi
     # Restore cursor if interactive terminal
     if [[ -t 1 ]]; then
         printf '\033[?25h' 2>/dev/null || :
@@ -385,7 +478,8 @@ OPTIONS
         Disable colored output
 
     -v, --verbose
-        Enable verbose mode for debugging
+        Enable verbose mode for debugging. The tracker's passkey is
+        hidden, as everywhere else
 
     -V, --version
         Display version
@@ -415,6 +509,14 @@ RATIO CALCULATION
     - Ratio = 1.0  : You've given back as much as you received
     - Ratio > 1.0  : You're a good community member!
 
+    The final ratio counts what the tracker accepted. An upload value is
+    sent in steps of 16 KB, like the emulated clients do.
+
+EXIT CODE
+    0  the tracker accepted the announces, the last one included
+    1  an invalid torrent or option, no announce accepted, or the last
+       one (the total) not accepted
+
 NOTE
     This tool sends real HTTP requests to the tracker.
     Use responsibly and only on trackers you are authorized to use.
@@ -426,88 +528,121 @@ EOF
 # BENCODE PARSING (TORRENT FORMAT)
 ################################################################################
 
-# Bencode parsing with POSIX tools only (100% bash)
-parse_torrent_bash() {
-    local torrent_file="$1"
-    local content name="" size="" piece_length="" tracker="" comment=""
-
-    # Read raw content as binary text
-    # Use tr to strip null bytes before bash sees them (avoids "ignored null byte" warning)
-    content=$(LC_ALL=C tr -d '\0' < "$torrent_file")
-
-    # Torrent name - search for "4:name" followed by length and name
-    if [[ "$content" =~ 4:name([0-9]+): ]]; then
-        local name_len="${BASH_REMATCH[1]}"
-        local after_match="${content#*4:name"${name_len}":}"
-        name="${after_match:0:$name_len}"
-    else
-        # Fallback: use the filename
-        name="${torrent_file##*/}"
-        name="${name%.torrent}"
-    fi
-
-    # Total size - two cases:
-    # 1. Single file: "6:lengthi<N>e" in the info dict
-    # 2. Multi-file: "5:filesl" with multiple "6:lengthi<N>e"
-    if [[ "$content" =~ 5:filesl ]]; then
-        # Multi-file: extract "files" section and sum
-        local files_section="${content#*5:filesl}"
-
-        # Stop at closing of files list
-        if [[ "$files_section" =~ (.*[ee])4:name ]]; then
-            files_section="${BASH_REMATCH[1]}"
-        fi
-
-        # Extract all "lengthi<number>e"
-        local total=0
-        while [[ "$files_section" =~ lengthi([0-9]+)e ]]; do
-            total=$((total + BASH_REMATCH[1]))
-            files_section="${files_section#*lengthi"${BASH_REMATCH[1]}"e}"
-        done
-
-        if [[ $total -gt 0 ]]; then
-            size="$total"
-        fi
-    else
-        # Single file
-        if [[ "$content" =~ 6:lengthi([0-9]+)e ]]; then
-            size="${BASH_REMATCH[1]}"
-        fi
-    fi
-
-    # Piece length
-    if [[ "$content" =~ piece\ lengthi([0-9]+)e ]]; then
-        piece_length="${BASH_REMATCH[1]}"
-    fi
-
-    # Tracker
-    if [[ "$content" =~ announce([0-9]+): ]]; then
-        local tracker_len="${BASH_REMATCH[1]}"
-        local after_announce="${content#*announce"${tracker_len}":}"
-        tracker="${after_announce:0:$tracker_len}"
-    fi
-
-    # Comment
-    if [[ "$content" =~ comment([0-9]+): ]]; then
-        local comment_len="${BASH_REMATCH[1]}"
-        local after_comment="${content#*comment"${comment_len}":}"
-        comment="${after_comment:0:$comment_len}"
-    fi
-
-    # These come from whoever made the torrent. A line break would pass for
-    # another field below (a comment could replace the tracker), and escape
-    # sequences would reach the terminal.
-    name="${name//[[:cntrl:]]/}"
-    tracker="${tracker//[[:cntrl:]]/}"
-    comment="${comment//[[:cntrl:]]/}"
-
-    # Output all at once (faster)
-    printf 'NAME=%s\nSIZE=%s\nPIECE_LENGTH=%s\nTRACKER=%s\nCOMMENT=%s\n' \
-        "$name" \
-        "${size:-0}" \
-        "${piece_length:-262144}" \
-        "$tracker" \
-        "$comment"
+# Read a bencoded dictionary (a torrent, a tracker's answer) and print the
+# values asked for, one per line: "path=s<octal escapes>" or "path=i<digits>".
+# A path is the keys that lead to the value ("info/piece length", "*" for a
+# list's items), so the same text inside a name or a comment is never taken for
+# it. Also printed: "info=<offset> <length>", and "trailing=1" when something
+# follows the dictionary. Fails unless the dictionary is well formed and whole.
+#
+# The bytes go through od and awk: bash drops null bytes, and is too slow to
+# walk a file of several MB. Strings nobody asked for are skipped line by line.
+read_bencode() {
+    local file="$1" wanted="$2"
+    od -An -v -tu1 "$file" | awk -v wanted="|${wanted}|" '
+        function fail() { bad = 1; exit 1 }
+        function path(    i, p) {
+            p = key[1]
+            for (i = 2; i <= depth; i++) p = p "/" key[i]
+            return p
+        }
+        function is_wanted(p) {
+            return index(wanted, "|" p "|") || (p ~ /^info\/file tree\/.*\/\/length$/ && index(wanted, "|info/file tree|"))
+        }
+        function value_done() {
+            if (depth == 0) finished = 1
+            else if (type[depth] == "d") want_key[depth] = 1
+        }
+        function open_container(t) {
+            if (depth > 0 && path() == "info") {
+                if (t != "d" || info_seen++) fail()
+                info_start = pos
+            }
+            depth++
+            type[depth] = t
+            want_key[depth] = (t == "d")
+            key[depth] = (t == "l") ? "*" : ""
+        }
+        function close_container() {
+            # A key without its value
+            if (type[depth] == "d" && !want_key[depth]) fail()
+            depth--
+            if (depth > 0 && path() == "info") printf "info=%.0f %.0f\n", info_start, pos - info_start + 1
+            value_done()
+        }
+        function string_done() {
+            if (reading_key) {
+                key[depth] = text
+                want_key[depth] = 0
+            } else {
+                if (depth > 0 && path() == "info") fail()
+                if (capture) print path() "=s" text
+                value_done()
+            }
+            state = ""
+        }
+        {
+            # A whole line inside a string nobody asked for
+            if (state == "string" && !capture && !reading_key && left > 16) { left -= 16; pos += 16; next }
+            for (i = 1; i <= NF; i++) {
+                c = $i + 0
+                if (finished) {
+                    if (c != 10 && c != 13 && c != 32) trailing = 1
+                } else if (state == "string") {
+                    if (reading_key) {
+                        # Printable, and no "/" or "*": a key cannot pass for a path
+                        if (length(text) < 256) text = text ((c >= 32 && c < 127 && c != 47 && c != 42) ? sprintf("%c", c) : "?")
+                    } else if (capture && c >= 32 && c != 127) {
+                        text = text sprintf("\\0%03o", c)
+                    }
+                    if (--left == 0) string_done()
+                } else if (state == "length") {
+                    if (c >= 48 && c <= 57) {
+                        left = left * 10 + c - 48
+                        if (left > 999999999) fail()
+                    } else if (c == 58) {
+                        state = "string"
+                        text = ""
+                        reading_key = (type[depth] == "d" && want_key[depth])
+                        capture = (!reading_key && is_wanted(path()))
+                        # The hashes of the pieces: their length says enough
+                        if (!reading_key && path() == "info/pieces") printf "info/pieces=n%.0f\n", left
+                        if (left == 0) string_done()
+                    } else fail()
+                } else if (state == "integer") {
+                    if (c == 101) {
+                        if (number !~ /^-?[0-9]+$/) fail()
+                        if (path() == "info") fail()
+                        if (is_wanted(path())) printf "%s=i%s\n", path(), number
+                        state = ""
+                        value_done()
+                    } else if (c == 45 || (c >= 48 && c <= 57)) {
+                        number = number sprintf("%c", c)
+                    } else fail()
+                } else if (depth == 0 && c != 100) {
+                    fail()
+                } else if (c >= 48 && c <= 57) {
+                    state = "length"
+                    left = c - 48
+                } else if (c == 101) {
+                    close_container()
+                } else if (depth > 0 && type[depth] == "d" && want_key[depth]) {
+                    fail()
+                } else if (c == 105) {
+                    state = "integer"
+                    number = ""
+                } else if (c == 108) {
+                    open_container("l")
+                } else if (c == 100) {
+                    open_container("d")
+                } else fail()
+                pos++
+            }
+        }
+        END {
+            if (bad || !finished) exit 1
+            if (trailing) print "trailing=1"
+        }'
 }
 
 # Parse the torrent file
@@ -526,35 +661,56 @@ parse_torrent() {
 
     # Verify bencode signature (must start with 'd')
     local first_byte
-    first_byte=$(LC_ALL=C head -c1 "$torrent_file")
+    first_byte=$(LC_ALL=C head -c1 "$torrent_file" | tr -d '\0')
     if [[ "$first_byte" != "d" ]]; then
         error "File does not appear to be a valid torrent file"
     fi
 
-    # Parse with pure bash only
-    verbose "Parsing bencode with pure bash"
+    verbose "Parsing bencode"
     local parsed
-    parsed=$(parse_torrent_bash "$torrent_file")
+    parsed=$(read_bencode "$torrent_file" \
+        "announce|comment|info/name|info/length|info/files/*/length|info/file tree|info/piece length") \
+        || error "Torrent file is damaged or incomplete"
 
-    # Extract values via parameter expansion (0 subshell)
-    local line
-    while IFS= read -r line; do
-        case "$line" in
-            NAME=*)         TORRENT_NAME="${line#NAME=}" ;;
-            SIZE=*)         TORRENT_SIZE="${line#SIZE=}" ;;
-            PIECE_LENGTH=*) TORRENT_PIECE_LENGTH="${line#PIECE_LENGTH=}" ;;
-            TRACKER=*)      TORRENT_TRACKER="${line#TRACKER=}" ;;
-            COMMENT=*)      TORRENT_COMMENT="${line#COMMENT=}" ;;
+    # The first value counts where a key is there twice. Line breaks and escape
+    # sequences are already out of the texts: they come from whoever made the
+    # torrent, and are shown on the terminal.
+    local field value single="" files="" tree="" pieces=0
+    while IFS='=' read -r field value; do
+        # A size of more than 15 digits is no size, and would overflow the sum
+        case "$field" in
+            info/length|info/files/*|"info/file tree/"*|"info/piece length")
+                [[ "$value" =~ ^i[0-9]{1,15}$ ]] || error "Torrent file is damaged: ${field} is not a size" ;;
+        esac
+        case "$field" in
+            info)                [[ $INFO_LENGTH -gt 0 ]] || { INFO_START="${value% *}"; INFO_LENGTH="${value#* }"; } ;;
+            info/name)           [[ -n "$TORRENT_NAME" || "$value" != s* ]] || printf -v TORRENT_NAME '%b' "${value#s}" ;;
+            announce)            [[ -n "$TORRENT_TRACKER" || "$value" != s* ]] || printf -v TORRENT_TRACKER '%b' "${value#s}" ;;
+            comment)             [[ -n "$TORRENT_COMMENT" || "$value" != s* ]] || printf -v TORRENT_COMMENT '%b' "${value#s}" ;;
+            info/pieces)         pieces="${value#n}" ;;
+            info/length)         [[ -n "$single" ]] || single=$((10#${value#i})) ;;
+            info/files/*)        files=$((${files:-0} + 10#${value#i})) ;;
+            "info/file tree/"*)  tree=$((${tree:-0} + 10#${value#i})) ;;
+            "info/piece length") [[ -n "$TORRENT_PIECE_LENGTH" ]] || TORRENT_PIECE_LENGTH=$((10#${value#i})) ;;
         esac
     done <<< "$parsed"
 
-    # Default values if empty
+    if [[ $INFO_LENGTH -eq 0 ]]; then
+        error "No info dict found in torrent file"
+    fi
+    if [[ "${TORRENT_PIECE_LENGTH:-0}" -eq 0 ]]; then
+        error "Torrent file is damaged: its info dict has no piece length"
+    fi
+    # One 20-byte hash per piece, except in a torrent of the v2 format alone
+    if [[ $((pieces % 20)) -ne 0 ]] || [[ $pieces -eq 0 && -z "$tree" ]]; then
+        error "Torrent file is damaged: its info dict has no piece hashes"
+    fi
+    TORRENT_SIZE="${single:-${files:-${tree:-0}}}"
+
+    # Default value if empty
     if [[ -z "$TORRENT_NAME" ]]; then
         TORRENT_NAME="${torrent_file##*/}"
         TORRENT_NAME="${TORRENT_NAME%.torrent}"
-    fi
-    if [[ -z "$TORRENT_PIECE_LENGTH" ]]; then
-        TORRENT_PIECE_LENGTH=262144
     fi
 
     # Calculate number of pieces
@@ -565,14 +721,16 @@ parse_torrent() {
         TORRENT_PIECES="?"
     fi
 
-    verbose "Name: $TORRENT_NAME"
-    verbose "Size: $TORRENT_SIZE bytes"
-    verbose "Pieces: $TORRENT_PIECES"
     # A scheme is case-insensitive, unlike the path: HTTP:// is http://
     if [[ "$TORRENT_TRACKER" == *://* ]]; then
         TORRENT_TRACKER="$(printf '%s' "${TORRENT_TRACKER%%://*}" | tr '[:upper:]' '[:lower:]')://${TORRENT_TRACKER#*://}"
     fi
-    verbose "Tracker: $TORRENT_TRACKER"
+    hide_passkey
+
+    verbose "Name: $TORRENT_NAME"
+    verbose "Size: $TORRENT_SIZE bytes"
+    verbose "Pieces: $TORRENT_PIECES"
+    verbose "Tracker: $TRACKER_SHOWN"
 }
 
 ################################################################################
@@ -582,82 +740,9 @@ parse_torrent() {
 compute_info_hash() {
     local torrent_file="$1"
 
-    verbose "Computing info_hash (pure shell)"
-
-    # Read file as hex bytes (space-separated, lowercase)
-    local hex_bytes
-    hex_bytes=$(od -An -tx1 -v "$torrent_file" | tr -d '\n ')
-
-    # Recursive bencode end finder
-    _skip_bencode_value() {
-        local p=$1
-        local ch="${hex_bytes:$p:2}"
-
-        # Past the end: the file is cut short (or not bencode at all)
-        case "$ch" in
-            64|6c)  # 'd' (0x64) or 'l' (0x6c) — dict or list
-                p=$((p + 2))
-                while [[ "${hex_bytes:$p:2}" != "65" ]]; do  # not 'e' (0x65)
-                    p=$(_skip_bencode_value "$p") || return 1
-                done
-                echo $((p + 2))  # skip the 'e'
-                ;;
-            69)  # 'i' (0x69) — integer i<digits>e
-                p=$((p + 2))
-                while [[ "${hex_bytes:$p:2}" != "65" ]]; do
-                    [[ -n "${hex_bytes:$p:2}" ]] || return 1
-                    p=$((p + 2))
-                done
-                echo $((p + 2))  # skip the 'e'
-                ;;
-            3[0-9]|[0-9][0-9])  # digit — string length prefix
-                # Collect ASCII digits until we hit ':' (0x3a)
-                local num_str=""
-                while [[ "${hex_bytes:$p:2}" != "3a" ]]; do
-                    [[ -n "${hex_bytes:$p:2}" ]] || return 1
-                    # Convert hex to ASCII char
-                    local byte_val=$((16#${hex_bytes:$p:2}))
-                    if [[ $byte_val -ge 48 && $byte_val -le 57 ]]; then
-                        num_str+=$(printf '%b' "\\$(printf '%03o' "$byte_val")")
-                    else
-                        break
-                    fi
-                    p=$((p + 2))
-                done
-                p=$((p + 2))  # skip ':'
-                [[ "$num_str" =~ ^[0-9]{1,9}$ ]] || return 1
-                local str_len=$((10#$num_str))
-                p=$((p + str_len * 2))
-                [[ $p -le ${#hex_bytes} ]] || return 1
-                echo "$p"
-                ;;
-            *)
-                return 1
-                ;;
-        esac
-    }
-
-    # Walk the top-level dict to its "info" key: searching for the bytes
-    # "4:info" would also find them inside a comment, and hash the wrong part
-    local pos=2 key="" info_start=0 end_pos=0
-    while [[ "${hex_bytes:$pos:2}" != "65" ]]; do
-        end_pos=$(_skip_bencode_value "$pos") || error "Torrent file is damaged or incomplete"
-        key="${hex_bytes:$pos:$((end_pos - pos))}"
-        pos=$end_pos
-        end_pos=$(_skip_bencode_value "$pos") || error "Torrent file is damaged or incomplete"
-        if [[ "$key" == "343a696e666f" ]]; then  # 4:info
-            info_start=$((pos / 2))
-            break
-        fi
-        pos=$end_pos
-    done
-    if [[ $info_start -eq 0 ]]; then
-        error "No info dict found in torrent file"
-    fi
-    local info_end=$((end_pos / 2))
-    local info_len=$((info_end - info_start))
-
-    verbose "Info dict: offset=$info_start length=$info_len"
+    # Where the info dict is: parse_torrent read it from the file's structure
+    local info_start=$INFO_START info_len=$INFO_LENGTH
+    verbose "Computing info_hash (info dict: offset=$info_start length=$info_len)"
 
     # Extract info dict bytes and compute SHA1
     local sha1_hex
@@ -820,7 +905,7 @@ start_peer_listener() {
         return 0
     fi
 
-    LISTENER_TMPDIR=$(mktemp -d)
+    LISTENER_TMPDIR=$(mktemp -d "$WORK_DIR/listener.XXXXXX")
     create_bt_handshake "$LISTENER_TMPDIR/response"
     create_bt_bitfield "$LISTENER_TMPDIR/response" "$TORRENT_PIECES"
 
@@ -886,6 +971,8 @@ send_announce() {
 
     # Round downloaded to 16KB boundary
     local rounded_downloaded
+    ANNOUNCE_UPLOADED=$rounded_uploaded
+
     if [[ $DOWNLOADED -gt 0 ]]; then
         rounded_downloaded=$(round_to_boundary "$DOWNLOADED" 16384)
     else
@@ -893,12 +980,8 @@ send_announce() {
     fi
 
     # Build query with client-specific parameter order and values
-    local url="${TORRENT_TRACKER}"
-    if [[ "$url" == *"?"* ]]; then
-        url+="&"
-    else
-        url+="?"
-    fi
+    local url="" separator="?"
+    [[ "$TORRENT_TRACKER" == *"?"* ]] && separator="&"
     url+="info_hash=${INFO_HASH}"
     url+="&peer_id=${PEER_ID}"
     url+="&port=${SESSION_PORT}"
@@ -935,15 +1018,16 @@ send_announce() {
             ;;
     esac
 
-    verbose "Announce URL: $url"
+    verbose "Announce URL: ${TRACKER_SHOWN}${separator}${url}"
+    url="${TORRENT_TRACKER}${separator}${url}"
 
+    # In the run's own directory: a request cut short leaves nothing behind
     local tmpfile
-    tmpfile=$(mktemp)
-    ANNOUNCE_TMPFILE="$tmpfile"
+    tmpfile=$(mktemp "$WORK_DIR/answer.XXXXXX")
 
-    # Extract tracker host for Host header
+    # The host alone for the Host header
     local tracker_host
-    tracker_host=$(echo "$TORRENT_TRACKER" | sed -E 's|https?://([^/]+).*|\1|')
+    tracker_host=$(get_tracker_authority)
 
     local http_code user_agent
     user_agent=$(get_client_user_agent)
@@ -957,13 +1041,17 @@ send_announce() {
     # The goodbye must not hold the exit back when the tracker is unreachable
     local max_time=30
     [[ "$event" == "stopped" ]] && max_time=10
-    http_code=$(curl --globoff --silent --max-time "$max_time" --compressed --http1.1 \
+    # The URL goes to curl's input, not to its arguments: it holds the passkey,
+    # and any program of the machine can list the arguments of another
+    url="${url//\\/\\\\}"
+    url="${url//\"/\\\"}"
+    http_code=$(printf 'url = "%s"\n' "$url" | curl --globoff --silent --max-time "$max_time" --compressed --http1.1 \
         ${dns_args[@]+"${dns_args[@]}"} \
         --header "Host: ${tracker_host}" \
         --header "User-Agent: ${user_agent}" \
         --header "Accept-Encoding: gzip" \
         --header "Accept:" \
-        --output "$tmpfile" --write-out '%{http_code}' "$url" 2>/dev/null) || {
+        --output "$tmpfile" --write-out '%{http_code}' --config - 2>/dev/null) || {
         rm -f "$tmpfile"
         verbose "Network error during announce"
         ANNOUNCE_RESULT="NETWORK_ERROR"
@@ -983,35 +1071,36 @@ send_announce() {
 
 parse_tracker_response() {
     local response_file="$1"
-    local content
 
-    # Compact peer lists contain null bytes: strip them before bash sees them
-    content=$(tr -d '\0' < "$response_file" 2>/dev/null) || {
-        ANNOUNCE_RESULT="NETWORK_ERROR"
-        return 0
-    }
-
-    # A block page, a login page or an empty body also come with HTTP 200
-    if [[ "$content" != d* ]]; then
-        verbose "Not a tracker answer: ${content:0:80}"
-        ANNOUNCE_RESULT="INVALID_ANSWER"
-        return 0
-    fi
+    # A block page, a login page or an empty body also come with HTTP 200, and
+    # some of them begin like a dictionary ("denied")
+    local fields field value reason="" interval="" known=false
+    fields=$(read_bencode "$response_file" "failure reason|interval|complete|peers|peers6") || fields="invalid"
+    while IFS='=' read -r field value; do
+        case "$field" in
+            "failure reason")          [[ "$value" != s* ]] || { printf -v reason '%b' "${value#s}"; reason="${reason:-no reason given}"; } ;;
+            interval)                  [[ ! "$value" =~ ^i[0-9]+$ ]] || { interval="${value#i}"; known=true; } ;;
+            complete|peers|"peers/*"*|peers6) known=true ;;
+            invalid|trailing)          known=false; reason=""; break ;;
+        esac
+    done <<< "$fields"
 
     # Check for failure reason
-    if [[ "$content" =~ 14:failure\ reason([0-9]+): ]]; then
-        local reason_len="${BASH_REMATCH[1]}"
-        local after="${content#*14:failure reason"${reason_len}":}"
-        local reason="${after:0:$reason_len}"
-        reason="${reason//[[:cntrl:]]/}"
+    if [[ -n "$reason" ]]; then
+        reason=$(redact "$reason")
         verbose "Tracker failure: $reason"
         ANNOUNCE_RESULT="TRACKER_ERROR:${reason}"
         return 0
     fi
 
-    # Extract interval
-    if [[ "$content" =~ 8:intervali([0-9]+)e ]]; then
-        ANNOUNCE_INTERVAL="${BASH_REMATCH[1]}"
+    if [[ "$known" == false ]]; then
+        verbose "Not a tracker answer: $(redact "$(head -c 80 "$response_file" | tr -d '[:cntrl:]')")"
+        ANNOUNCE_RESULT="INVALID_ANSWER"
+        return 0
+    fi
+
+    if [[ -n "$interval" ]]; then
+        ANNOUNCE_INTERVAL="$interval"
         [[ ${#ANNOUNCE_INTERVAL} -le 6 ]] || ANNOUNCE_INTERVAL=999999
         ANNOUNCE_INTERVAL=$((10#$ANNOUNCE_INTERVAL))
         [[ $ANNOUNCE_INTERVAL -ge $MIN_ANNOUNCE_INTERVAL ]] || ANNOUNCE_INTERVAL=$MIN_ANNOUNCE_INTERVAL
@@ -1020,6 +1109,7 @@ parse_tracker_response() {
 
     ANNOUNCE_RESULT="OK"
     ANNOUNCE_ACCEPTED=true
+    REPORTED_UPLOADED=$ANNOUNCE_UPLOADED
 }
 
 # Print the outcome of the last announce on its own line
@@ -1038,6 +1128,10 @@ report_announce_result() {
             echo "  ${YELLOW}${label}: HTTP error: ${ANNOUNCE_RESULT#HTTP_ERROR:}${RESET}"
             ;;
         NETWORK_ERROR)
+            if [[ "$label" == "Stopped" ]]; then
+                echo "  ${YELLOW}${label}: network error${RESET}"
+                return 0
+            fi
             echo "  ${YELLOW}${label}: network error (will retry)${RESET}"
             check_system_dns
             show_dns_tip
@@ -1072,11 +1166,11 @@ display_torrent_info() {
     fi
 
     if [[ -n "$TORRENT_TRACKER" ]]; then
-        echo "  ${DIM}Tracker:${RESET}       ${TORRENT_TRACKER}"
+        echo "  ${DIM}Tracker:${RESET}       ${TRACKER_SHOWN}"
     fi
 
     if [[ -n "$TORRENT_COMMENT" ]]; then
-        echo "  ${DIM}Comment:${RESET}       ${TORRENT_COMMENT}"
+        echo "  ${DIM}Comment:${RESET}       $(redact "$TORRENT_COMMENT")"
     fi
 
     echo ""
@@ -1122,6 +1216,15 @@ show_download_status() {
         "$speed" "$elapsed_str" "$next_str"
 }
 
+# Uploaded / torrent size, or n/a when the torrent gives no size
+ratio_of() {
+    awk -v up="$1" -v down="$2" 'BEGIN {
+        if (down > 0) printf "%.2f", up / down
+        else printf "n/a"
+    }'
+}
+
+# The simulated upload grows all the time; the ratio is the one the tracker was told
 show_status() {
     local uploaded=$1
     local torrent_size=$2
@@ -1130,10 +1233,7 @@ show_status() {
     local next_in=$5
 
     local ratio_str
-    ratio_str=$(awk -v up="$uploaded" -v down="$torrent_size" 'BEGIN {
-        if (down > 0) printf "%.2f", up / down
-        else printf "0.00"
-    }')
+    ratio_str=$(ratio_of "$REPORTED_UPLOADED" "$torrent_size")
 
     local elapsed_str
     elapsed_str=$(format_duration "$elapsed")
@@ -1141,7 +1241,7 @@ show_status() {
     local next_str
     next_str=$(format_duration "$next_in")
 
-    printf '\r\033[K  %s %s uploaded | ratio %s | %s KB/s | %s elapsed | next in %s ' \
+    printf '\r\033[K  %s %s simulated | reported ratio %s | %s KB/s | %s | next in %s ' \
         "${GREEN}↑${RESET}" \
         "$(format_size "$uploaded")" "$ratio_str" \
         "$speed" "$elapsed_str" "$next_str"
@@ -1157,27 +1257,20 @@ show_final_results() {
     echo ""
     echo ""
 
-    # Calculate ratio
-    local download_size
-    if [[ "$TORRENT_SIZE" != "0" ]]; then
-        download_size=$TORRENT_SIZE
-    else
-        download_size=$((1024 * 1024 * 1024))  # 1 GB default
-    fi
-
     local ratio
-    ratio=$(awk -v up="$UPLOADED" -v down="$download_size" 'BEGIN { printf "%.2f", up / down }')
+    ratio=$(ratio_of "$REPORTED_UPLOADED" "$TORRENT_SIZE")
 
     local elapsed=$((SECONDS - SIMULATION_START))
 
     echo "  ${BOLD}${YELLOW}ANNOUNCE STOPPED${RESET} (Ctrl+C)"
     echo ""
     echo "  ${BOLD}RESULTS${RESET}"
-    echo "  ${DIM}Uploaded:${RESET}      $(format_size "$UPLOADED")"
+    echo "  ${DIM}Simulated:${RESET}     $(format_size "$UPLOADED")"
+    echo "  ${DIM}Reported:${RESET}      $(format_size "$REPORTED_UPLOADED") (accepted by the tracker)"
     echo "  ${DIM}Duration:${RESET}      $(format_duration "$elapsed")"
 
     if [[ "$TORRENT_SIZE" != "0" ]]; then
-        echo "  ${DIM}Torrent size:${RESET}  $(format_size "$download_size")"
+        echo "  ${DIM}Torrent size:${RESET}  $(format_size "$TORRENT_SIZE")"
     fi
 
     if [[ "$ANNOUNCE_ACCEPTED" == false ]]; then
@@ -1186,7 +1279,15 @@ show_final_results() {
         return 0
     fi
 
+    if [[ "$ANNOUNCE_RESULT" != "OK" ]]; then
+        echo "  ${BOLD}${RED}The last announce was not accepted: only what was reported before counts.${RESET}"
+    fi
+
     echo "  ${DIM}Reported ratio:${RESET} ${BOLD}${ratio}${RESET}"
+    if [[ "$ratio" == "n/a" ]]; then
+        echo ""
+        return 0
+    fi
 
     local ratio_status
     ratio_status=$(awk -v r="$ratio" 'BEGIN { print (r < 1.0) ? "low" : (r > 1.0) ? "high" : "equal" }')
@@ -1217,10 +1318,11 @@ send_stopped_and_exit() {
     # Ignore further signals while the stopped announce is in flight
     trap '' INT TERM HUP
     send_announce "stopped" || true
-    verbose "Stopped announce result: ${ANNOUNCE_RESULT:-empty}"
+    echo ""
+    report_announce_result "Stopped"
     stop_peer_listener
     show_final_results
-    [[ "$ANNOUNCE_ACCEPTED" == true ]] || exit 1
+    [[ "$ANNOUNCE_RESULT" == "OK" ]] || exit 1
     exit 0
 }
 
@@ -1230,12 +1332,8 @@ run_announce_loop() {
     generate_session_key
     generate_session_port
 
-    local torrent_size
-    if [[ "$TORRENT_SIZE" != "0" ]]; then
-        torrent_size=$TORRENT_SIZE
-    else
-        torrent_size=$((1024 * 1024 * 1024))  # 1 GB default
-    fi
+    # Named in full: macOS's mktemp ignores TMPDIR otherwise
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ratio-master.XXXXXX")
 
     # Seed mode: we have the full file (left=0) but downloaded nothing this
     # session; reporting the full size would be counted as download by the tracker
@@ -1305,7 +1403,7 @@ run_announce_loop() {
         next_in=$((ANNOUNCE_INTERVAL - since_last))
         [[ $next_in -lt 0 ]] && next_in=0
 
-        show_status "$UPLOADED" "$torrent_size" "$UPLOAD_SPEED" "$elapsed" "$next_in"
+        show_status "$UPLOADED" "$TORRENT_SIZE" "$UPLOAD_SPEED" "$elapsed" "$next_in"
 
         # Periodic announce while seeding
         if [[ $since_last -ge $ANNOUNCE_INTERVAL ]]; then
@@ -1313,7 +1411,7 @@ run_announce_loop() {
             send_announce "$next_event" || true
             LAST_ANNOUNCE_TIME=$SECONDS
             [[ "$ANNOUNCE_RESULT" == "OK" ]] && next_event=""
-            report_announce_result "Announce ($(format_size "$UPLOADED") uploaded)"
+            report_announce_result "Announce ($(format_size "$ANNOUNCE_UPLOADED") uploaded)"
         fi
 
         sleep "$sleep_interval"
@@ -1428,7 +1526,8 @@ main() {
     case "$TORRENT_TRACKER" in
         http://*|https://*) ;;
         "") error "This torrent has no tracker URL: there is nothing to announce to" ;;
-        *)  error "Unsupported tracker: ${TORRENT_TRACKER%%://*}:// (only http and https)" ;;
+        *://*) error "Unsupported tracker: ${TORRENT_TRACKER%%://*}:// (only http and https)" ;;
+        *)  error "Unsupported tracker: ${TRACKER_SHOWN} (only http:// and https://)" ;;
     esac
 
     run_announce_loop

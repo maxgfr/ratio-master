@@ -404,16 +404,30 @@ make_torrent() {
         'd6:lengthi1048576e4:name8:file.bin12:piece lengthi262144e6:pieces20:AAAAAAAAAAAAAAAAAAAAe' > "$1"
 }
 
-# fake_curl <body> — every announce gets <body> with HTTP 200, and is counted
+# fake_curl <body> — every announce gets <body> with HTTP 200, and is counted.
+# "announces" gets the arguments and the URL, wherever the URL came from;
+# "arguments" what any program of the machine could read.
+# FAKE_STOPPED_CODE: the HTTP code of the stopped announce. FAKE_HANG: write
+# half an answer, then wait that many seconds.
 fake_curl() {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cat > "$BATS_TEST_TMPDIR/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
-echo "$*" >> "$FAKE_DIR/announces"
-out="" prev=""
-for a in "$@"; do [[ "$prev" == "--output" ]] && out="$a"; prev="$a"; done
+out="" prev="" url=""
+for a in "$@"; do
+    [[ "$prev" == "--output" ]] && out="$a"
+    [[ "$prev" == "--config" && "$a" == "-" ]] && url=$(sed -n 's/^url = "\(.*\)"$/\1/p')
+    prev="$a"
+done
+echo "$*" >> "$FAKE_DIR/arguments"
+echo "$* $url" >> "$FAKE_DIR/announces"
+if [[ -n "${FAKE_HANG:-}" ]]; then
+    printf 'd8:interval' > "${out:-/dev/null}"
+    sleep "$FAKE_HANG"
+fi
 [[ -n "${FAKE_SLOW:-}" ]] && sleep "$FAKE_SLOW"
 cat "$FAKE_DIR/body" > "${out:-/dev/null}"
+[[ "$* $url" == *event=stopped* ]] && { printf '%s' "${FAKE_STOPPED_CODE:-200}"; exit 0; }
 printf 200
 FAKE
     chmod +x "$BATS_TEST_TMPDIR/bin/curl"
@@ -428,6 +442,12 @@ start_and_stop() {
     shift 2
     perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$SCRIPT" --no-color "$@" > "$BATS_TEST_TMPDIR/out" 2>&1 &
     pid=$!
+    if [ -n "${AWAIT:-}" ]; then
+        for i in {1..100}; do
+            [ "$(announce_count)" -gt "$AWAIT" ] && break
+            sleep 0.1
+        done
+    fi
     sleep "$after"
     kill -"$sig" "$pid" 2>/dev/null || true
     status=124
@@ -441,6 +461,16 @@ start_and_stop() {
     done
     if [ "$status" -eq 124 ]; then kill -KILL "$pid" 2>/dev/null || true; fi
     output=$(cat "$BATS_TEST_TMPDIR/out")
+}
+
+announce_count() {
+    if [ -e "$BATS_TEST_TMPDIR/announces" ]; then wc -l < "$BATS_TEST_TMPDIR/announces"; else echo 0; fi
+}
+
+# The same, the seconds counted from the first announce: a busy machine takes
+# its time to start the script
+announce_and_stop() {
+    AWAIT=$(announce_count) start_and_stop "$@"
 }
 
 @test "a cut torrent is refused instead of looping forever" {
@@ -518,6 +548,170 @@ start_and_stop() {
     start_and_stop INT 1 "$BATS_TEST_TMPDIR/t.torrent"
     [ "$status" -ne 124 ]
     grep -q "event=stopped" "$BATS_TEST_TMPDIR/announces"
+}
+
+# torrent <file> <top-level fields before info> <info value>
+torrent() {
+    printf 'd%s4:info%se' "$2" "$3" > "$1"
+}
+INFO='d6:lengthi1024e4:name4:real12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAe'
+TRACKER='8:announce31:http://tracker.invalid/announce'
+
+@test "only the tracker field of the torrent says where announces go" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    # The same text in another field, then as a key further down
+    torrent "$BATS_TEST_TMPDIR/a.torrent" "1:a30:announce19:http://demo.invalid$TRACKER" "$INFO"
+    torrent "$BATS_TEST_TMPDIR/b.torrent" "1:ad8:announce19:http://demo.invalide$TRACKER" "$INFO"
+    for t in a b; do
+        announce_and_stop TERM 1 "$BATS_TEST_TMPDIR/$t.torrent"
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"http://tracker.invalid/announce"* ]]
+    done
+    [ "$(grep -c "http://tracker.invalid/announce?info_hash=" "$BATS_TEST_TMPDIR/announces")" -eq 4 ]
+    ! grep -q "demo.invalid" "$BATS_TEST_TMPDIR/announces"
+}
+
+@test "metadata comes from its own fields, not from text that looks like it" {
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER"'7:comment26:4:name4:Fake6:lengthi9999e' "$INFO"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Name:          real"$'\n'* ]]
+    [[ "$output" == *"Size:          1 KB"$'\n'* ]]
+    [[ "$output" == *"Pieces:        1 (16 KB/piece)"* ]]
+
+    # A file named like a length, in a torrent of several files
+    torrent "$BATS_TEST_TMPDIR/m.torrent" "$TRACKER" \
+        'd5:filesld6:lengthi1000e4:pathl12:lengthi9000eeed6:lengthi24e4:pathl1:beee4:name4:real12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAe'
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/m.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Size:          1 KB"$'\n'* ]]
+}
+
+@test "a torrent that is not whole or not one is refused, dry run or not" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    local t="$BATS_TEST_TMPDIR/t.torrent" i=0 case
+    torrent "$t" "$TRACKER" "$INFO"
+    run "$SCRIPT" --dry-run --no-color "$t"
+    [ "$status" -eq 0 ]
+    local cases=(
+        "d${TRACKER}4:info${INFO}"             # the last "e" is missing
+        "d${TRACKER}4:info1:xe"                # info is a string
+        "d${TRACKER}4:infode"                  # info is empty, and nothing ends
+        "d${TRACKER}4:infodee"                 # info is empty
+        "d${TRACKER}4:infoe"                   # a key without a value
+        "d${TRACKER}4:info${INFO}4:info${INFO}e"  # two of them
+        "di1e1:a4:info${INFO}e"                # a key that is a number
+        "d${TRACKER}4:infod6:lengthi1024e4:name4:real12:piece lengthi0e6:pieces20:AAAAAAAAAAAAAAAAAAAAee"
+        "d${TRACKER}4:infod6:lengthi1024e4:name4:real12:piece lengthi16384e6:pieces7:AAAAAAAee"
+        "d${TRACKER}4:infod6:lengthi-1024e4:name4:real12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee"
+    )
+    for case in "${cases[@]}"; do
+        printf '%s' "$case" > "$t"
+        echo "case: $case"
+        run "$SCRIPT" --dry-run --no-color "$t"
+        echo "$output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"ERROR:"* ]]
+        [[ "$output" != *"info_hash"* ]]
+        start_and_stop CONT 1 "$t"
+        [ "$status" -eq 1 ]
+    done
+    [ ! -e "$BATS_TEST_TMPDIR/announces" ]
+}
+
+@test "the passkey is in no output and in no argument of a program" {
+    local url out
+    for url in 'https://tracker.invalid/announce?passkey=DEMOKEY1' 'https://tracker.invalid/DEMOKEY1/announce' 'https://DEMOKEY1:x@tracker.invalid/announce'; do
+        rm -f "$BATS_TEST_TMPDIR/arguments" "$BATS_TEST_TMPDIR/announces"
+        make_torrent "$BATS_TEST_TMPDIR/t.torrent" "$url" "see $url"
+        fake_curl 'd14:failure reason25:unknown passkey: DEMOKEY1e'
+        announce_and_stop TERM 1 --verbose "$BATS_TEST_TMPDIR/t.torrent"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"unknown passkey: ***"* ]]
+        [[ "$output" == *"Announce URL: https://"* ]]
+        [[ "$output" == *"tracker.invalid"* ]]
+        [[ "$output" != *DEMOKEY1* ]]
+        # The tracker still gets it
+        grep -qF "$url" "$BATS_TEST_TMPDIR/announces"
+        ! grep -q DEMOKEY1 "$BATS_TEST_TMPDIR/arguments"
+        # A web page that repeats the address
+        fake_curl "<html>$url is blocked</html>"
+        announce_and_stop TERM 1 --verbose "$BATS_TEST_TMPDIR/t.torrent"
+        [[ "$output" == *"Not a tracker answer"* ]]
+        [[ "$output" != *DEMOKEY1* ]]
+        run "$SCRIPT" --dry-run --verbose --no-color "$BATS_TEST_TMPDIR/t.torrent"
+        [ "$status" -eq 0 ]
+        [[ "$output" != *DEMOKEY1* ]]
+    done
+}
+
+@test "an answer that only begins like a tracker's is not accepted" {
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    local body
+    for body in 'denied' 'de' 'd8:intervali1800e5:peers0:' 'd8:intervali1800e5:peers0:e<html>' 'd5:hello5:worlde' ''; do
+        fake_curl "$body"
+        announce_and_stop TERM 1 "$BATS_TEST_TMPDIR/t.torrent"
+        echo "body: $body"; echo "$output"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"not a tracker's"* ]]
+        [[ "$output" == *"nothing was reported"* ]]
+        [[ "$output" != *"responded OK"* ]]
+    done
+}
+
+@test "an answer with its peers as a list is a tracker's" {
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    fake_curl 'd8:intervali900e5:peersld2:ip9:127.0.0.14:porti6881eeee'
+    announce_and_stop TERM 1 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"responded OK (interval: 900s)"* ]]
+}
+
+@test "an upload the tracker did not take is not reported, and the failure shows" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    export FAKE_STOPPED_CODE=503
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    announce_and_stop TERM 2 --speed 4096 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Stopped: HTTP error: 503"* ]]
+    [[ "$output" == *"last announce was not accepted"* ]]
+    [[ "$output" == *"Reported:      0 B"* ]]
+    [[ "$output" == *"Reported ratio: 0.00"* ]]
+}
+
+@test "the ratio is that of the upload value sent" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    # 1 KB torrent; less than the 16 KB step an upload value is sent in
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER" "$INFO"
+    announce_and_stop TERM 2 --speed 2 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c "uploaded=0&" "$BATS_TEST_TMPDIR/announces")" -eq 2 ]
+    [[ "$output" == *"Reported ratio: 0.00"* ]]
+
+    announce_and_stop TERM 2 --speed 1024 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    local sent
+    sent=$(sed -n 's/.*uploaded=\([0-9]*\)&.*event=stopped.*/\1/p' "$BATS_TEST_TMPDIR/announces" | tail -1)
+    [ "$sent" -gt 0 ]
+    [[ "$output" == *"Reported ratio: $((sent / 1024)).00"* ]]
+}
+
+@test "an interrupted request leaves no file behind" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    mkdir "$BATS_TEST_TMPDIR/tmp"
+    # Every temporary file or directory made is written down, wherever it is
+    printf '#!/usr/bin/env bash\nf=$("%s" "$@") && echo "$f" | tee -a "%s"\n' "$(PATH=/usr/bin:/bin type -P mktemp)" "$BATS_TEST_TMPDIR/made" \
+        > "$BATS_TEST_TMPDIR/bin/mktemp"
+    chmod +x "$BATS_TEST_TMPDIR/bin/mktemp"
+    local sig f
+    for sig in INT TERM; do
+        FAKE_HANG=2 TMPDIR="$BATS_TEST_TMPDIR/tmp" announce_and_stop "$sig" 1 "$BATS_TEST_TMPDIR/t.torrent"
+        [ "$status" -ne 124 ]
+        [ -z "$(ls -A "$BATS_TEST_TMPDIR/tmp")" ]
+    done
+    [ -s "$BATS_TEST_TMPDIR/made" ]
+    while read -r f; do [ ! -e "$f" ]; done < "$BATS_TEST_TMPDIR/made"
 }
 
 @test "--speed accepts a leading zero and refuses an absurd value" {

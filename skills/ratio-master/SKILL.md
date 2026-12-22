@@ -35,7 +35,8 @@ brew install maxgfr/tap/ratio-master      # provides `ratio-master`
      Check the tracker URL in a browser, then try `--dns cloudflare`.
 4. **Stop cleanly**: Ctrl+C, or `kill -TERM <pid>`. Never `kill -9`: that skips the `stopped`
    announce and leaves a ghost peer on the tracker. Exit code 1 with `nothing was reported` means
-   the tracker never accepted an announce.
+   the tracker never accepted an announce; with `the last announce was not accepted`, only
+   `Reported:` counts, not `Simulated:`.
 
 ## Options
 
@@ -46,7 +47,7 @@ brew install maxgfr/tap/ratio-master      # provides `ratio-master`
 | `-s, --speed <KB/s>` | Reported upload speed (randomized ±30%) | `512` |
 | `--dry-run` | Show torrent info and info_hash, send nothing | |
 | `--no-color` | Plain output (also honors `NO_COLOR`) | |
-| `-v, --verbose` | Debug output on stderr, including the full announce URL | |
+| `-v, --verbose` | Debug output on stderr, including the announce URL (passkey hidden) | |
 
 ## Examples
 
@@ -59,6 +60,7 @@ ratio-master -c ut -s 1024 --dns quad9 ~/Downloads/file.torrent
 ## Cautions
 
 - The tracker URL contains the user's **passkey** (`/announce/<passkey>`). Never paste it into
-  issues, PRs or chat. Mask it when you show output, especially with `--verbose`.
+  issues, PRs or chat. The script shows it as `***`, `--verbose` included; the torrent file and a
+  passkey in the host name itself (`<passkey>.tracker.org`) are not masked.
 - Announces are real requests on the user's tracker account. Run only when the user asks,
   and only on trackers they are authorized to use.

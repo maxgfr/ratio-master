@@ -23,7 +23,8 @@ A torrent ratio tool that sends real HTTP announce requests to BitTorrent tracke
 - Sends real HTTP announces to the tracker (`started`, regular updates, `stopped`)
 - Optional DNS-over-HTTPS resolver (`--dns`) when your ISP's DNS blocks the tracker
 - Reports incremental upload values with configurable speed
-- Displays live status: uploaded, ratio, speed, elapsed time, next announce
+- Hides the tracker's passkey in everything it shows, and keeps it out of process arguments
+- Displays live status: simulated upload, reported ratio, speed, elapsed time, next announce
 - Works on **Linux** and **macOS**
 - Pure shell implementation with minimal dependencies
 - Respects the [NO_COLOR](https://no-color.org/) standard
@@ -93,7 +94,7 @@ ratio-master [OPTIONS] <file.torrent>
 | `-s, --speed <KB/s>` | Upload speed in KB/s | `512` |
 | `--dry-run` | Show torrent info and info_hash without sending announces | - |
 | `--no-color` | Disable colored output | - |
-| `-v, --verbose` | Enable debug output | - |
+| `-v, --verbose` | Enable debug output (the passkey stays hidden) | - |
 | `-V, --version` | Show version | - |
 | `-h, --help` | Show help | - |
 
@@ -139,23 +140,31 @@ ratio-master --dry-run my-file.torrent
   STARTING ANNOUNCES
   (Ctrl+C to stop)
 
-  Tracker responded OK (interval: 1800s)
+  Started: tracker responded OK (interval: 1800s)
 
-  5 MB uploaded | ratio 0.05 | 512 KB/s | 10s elapsed | next announce in 29m50s
+  ↑ 5 MB simulated | reported ratio 0.00 | 512 KB/s | 10s | next in 29m50s
 
   ^C
+
+  Stopped: tracker responded OK (interval: 1800s)
 
   ANNOUNCE STOPPED (Ctrl+C)
 
   RESULTS
-  Uploaded:      5 MB
+  Simulated:     5 MB
+  Reported:      5 MB (accepted by the tracker)
   Duration:      10s
   Torrent size:  100 MB
   Reported ratio: 0.05
   Status:        Ratio below 1.0
 ```
 
-The exit code is 1 when the tracker never accepted an announce: nothing was reported.
+The reported ratio counts what the tracker accepted, not what was simulated: an upload value is
+sent with each announce, in steps of 16 KB like the emulated clients do.
+
+The exit code is 1 when the tracker never accepted an announce (nothing was reported), or did not
+accept the last one (what was simulated since the one before is not reported).
+A torrent file that is cut short or lacks its required fields is refused, `--dry-run` included.
 Trackers that are not `http://` or `https://` (`udp://` for instance) are refused at start.
 
 ## Understanding Ratio
@@ -179,7 +188,7 @@ Tips for maintaining a good ratio on private trackers:
 ## How It Works
 
 1. **Parse torrent file** - Extract tracker URL, torrent name, size, pieces
-2. **Compute info_hash** - Pure shell bencode parser + SHA1 (via `shasum` or `openssl`)
+2. **Compute info_hash** - Bencode parser in shell and awk + SHA1 (via `shasum` or `openssl`)
 3. **Generate peer_id** - Client-specific peer ID (e.g. `-qB4620-` for qBittorrent, `-UT3320-` for uTorrent)
 4. **Send `started` announce** - Initial HTTP request with `event=started`
 5. **Increment upload counter** - Simulate upload at specified speed
@@ -216,7 +225,9 @@ The test suite covers:
 - DNS selection (`--dns`, `-d`, presets, custom DoH URL, error cases)
 - DNS block detection (loopback answer, unresolvable tracker) and the `--dns` hint
 - `format_size` unit conversion with decimal precision
-- `compute_info_hash` computation in pure shell
+- `compute_info_hash` computation
+- Damaged or misleading torrents, answers that are not a tracker's
+- Passkey redaction, reported against simulated upload, temporary files
 - Color mode and NO_COLOR compliance
 
 ## Project Structure
@@ -228,7 +239,7 @@ ratio-master/
 ├── skills/
 │   └── ratio-master/SKILL.md    # Agent skill (npx skills add)
 ├── tests/
-│   ├── ratio-master.bats        # Test suite (53 tests)
+│   ├── ratio-master.bats        # Test suite (72 tests)
 │   ├── generate-fixtures.sh     # Generates test torrent files
 │   └── fixtures/                # Test .torrent files
 ├── .github/
