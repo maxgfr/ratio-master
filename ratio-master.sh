@@ -568,6 +568,10 @@ parse_torrent() {
     verbose "Name: $TORRENT_NAME"
     verbose "Size: $TORRENT_SIZE bytes"
     verbose "Pieces: $TORRENT_PIECES"
+    # A scheme is case-insensitive, unlike the path: HTTP:// is http://
+    if [[ "$TORRENT_TRACKER" == *://* ]]; then
+        TORRENT_TRACKER="$(printf '%s' "${TORRENT_TRACKER%%://*}" | tr '[:upper:]' '[:lower:]')://${TORRENT_TRACKER#*://}"
+    fi
     verbose "Tracker: $TORRENT_TRACKER"
 }
 

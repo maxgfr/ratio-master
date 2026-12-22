@@ -541,6 +541,16 @@ start_and_stop() {
     [[ "$output" == *"Unsupported tracker: udp://"* ]]
 }
 
+@test "the tracker's scheme is accepted in any letter case" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" HTTP://Tracker.invalid/Announce/KEY hi
+    start_and_stop TERM 2 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    # The path keeps its case, and the Host header holds the host alone
+    grep -q "http://Tracker.invalid/Announce/KEY?" "$BATS_TEST_TMPDIR/announces"
+    grep -q "Host: Tracker.invalid " "$BATS_TEST_TMPDIR/announces"
+}
+
 @test "a web page is not a tracker answer, and nothing accepted exits 1" {
     fake_curl '<html>Blocked by your provider</html>'
     make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
