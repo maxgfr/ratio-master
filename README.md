@@ -73,7 +73,7 @@ npx skills add maxgfr/ratio-master
 
 ### Requirements
 
-- **bash** 4.0+
+- **bash** 3.2+ (the one macOS ships works)
 - **curl** (for HTTP requests to tracker; 7.62+ for `--dns`)
 - **shasum** or **openssl** (for SHA1 computation of info_hash)
 - **awk** (included on all Unix systems)
@@ -155,6 +155,9 @@ ratio-master --dry-run my-file.torrent
   Status:        Ratio below 1.0
 ```
 
+The exit code is 1 when the tracker never accepted an announce: nothing was reported.
+Trackers that are not `http://` or `https://` (`udp://` for instance) are refused at start.
+
 ## Understanding Ratio
 
 ```
@@ -180,7 +183,7 @@ Tips for maintaining a good ratio on private trackers:
 3. **Generate peer_id** - Client-specific peer ID (e.g. `-qB4620-` for qBittorrent, `-UT3320-` for uTorrent)
 4. **Send `started` announce** - Initial HTTP request with `event=started`
 5. **Increment upload counter** - Simulate upload at specified speed
-6. **Send periodic announces** - Regular updates based on tracker's interval
+6. **Send periodic announces** - Regular updates based on tracker's interval (30 seconds at least)
 7. **Send `stopped` announce** - On Ctrl+C, send `event=stopped` before exiting
 
 All announces include: `info_hash`, `peer_id`, `uploaded`, `downloaded`, `left`, `port`, `compact`, and optional `event`.

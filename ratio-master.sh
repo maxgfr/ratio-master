@@ -50,7 +50,10 @@ SESSION_KEY=""            # random key per session (tracker identification)
 SESSION_PORT=0            # randomized port for this session
 ANNOUNCE_INTERVAL=60      # interval between announces (updated by tracker)
 LAST_ANNOUNCE_TIME=0      # epoch of last successful announce
-ANNOUNCE_RESULT=""        # OK | TRACKER_ERROR:<reason> | HTTP_ERROR:<code> | NETWORK_ERROR
+readonly MIN_ANNOUNCE_INTERVAL=30  # never announce more often, whatever the tracker says
+ANNOUNCE_RESULT=""        # OK | TRACKER_ERROR:<reason> | HTTP_ERROR:<code> | NETWORK_ERROR | INVALID_ANSWER
+ANNOUNCE_ACCEPTED=false   # true once the tracker accepted an announce
+ANNOUNCE_TMPFILE=""       # tracker answer being read
 
 # Respect the NO_COLOR standard (https://no-color.org/)
 # Capture env var BEFORE replacing it with our internal variable
@@ -226,13 +229,18 @@ cleanup() {
         rm -rf "$LISTENER_TMPDIR"
         LISTENER_TMPDIR=""
     fi
+    [[ -n "$ANNOUNCE_TMPFILE" ]] && rm -f "$ANNOUNCE_TMPFILE"
     # Restore cursor if interactive terminal
     if [[ -t 1 ]]; then
         printf '\033[?25h' 2>/dev/null || :
     fi
 }
 
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+# A trap that doesn't exit would let the script carry on after Ctrl+C
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 ################################################################################
 # UTILITIES
@@ -486,6 +494,13 @@ parse_torrent_bash() {
         comment="${after_comment:0:$comment_len}"
     fi
 
+    # These come from whoever made the torrent. A line break would pass for
+    # another field below (a comment could replace the tracker), and escape
+    # sequences would reach the terminal.
+    name="${name//[[:cntrl:]]/}"
+    tracker="${tracker//[[:cntrl:]]/}"
+    comment="${comment//[[:cntrl:]]/}"
+
     # Output all at once (faster)
     printf 'NAME=%s\nSIZE=%s\nPIECE_LENGTH=%s\nTRACKER=%s\nCOMMENT=%s\n' \
         "$name" \
@@ -569,37 +584,24 @@ compute_info_hash() {
     local hex_bytes
     hex_bytes=$(od -An -tx1 -v "$torrent_file" | tr -d '\n ')
 
-    # Find "4:info" in hex: 34 3a 69 6e 66 6f
-    local needle="343a696e666f"
-    local prefix="${hex_bytes%%"$needle"*}"
-
-    if [[ "${#prefix}" -eq "${#hex_bytes}" ]]; then
-        error "No info dict found in torrent file"
-    fi
-
-    # Byte offset where the info value starts (after "4:info" = 6 bytes)
-    local info_start=$(( ${#prefix} / 2 + 6 ))
-
-    # Parse bencode from hex to find the end of the info dict
-    # We work on the hex string, 2 hex chars = 1 byte
-    local pos=$((info_start * 2))
-
     # Recursive bencode end finder
     _skip_bencode_value() {
         local p=$1
         local ch="${hex_bytes:$p:2}"
 
+        # Past the end: the file is cut short (or not bencode at all)
         case "$ch" in
             64|6c)  # 'd' (0x64) or 'l' (0x6c) — dict or list
                 p=$((p + 2))
                 while [[ "${hex_bytes:$p:2}" != "65" ]]; do  # not 'e' (0x65)
-                    p=$(_skip_bencode_value "$p")
+                    p=$(_skip_bencode_value "$p") || return 1
                 done
                 echo $((p + 2))  # skip the 'e'
                 ;;
             69)  # 'i' (0x69) — integer i<digits>e
                 p=$((p + 2))
                 while [[ "${hex_bytes:$p:2}" != "65" ]]; do
+                    [[ -n "${hex_bytes:$p:2}" ]] || return 1
                     p=$((p + 2))
                 done
                 echo $((p + 2))  # skip the 'e'
@@ -608,6 +610,7 @@ compute_info_hash() {
                 # Collect ASCII digits until we hit ':' (0x3a)
                 local num_str=""
                 while [[ "${hex_bytes:$p:2}" != "3a" ]]; do
+                    [[ -n "${hex_bytes:$p:2}" ]] || return 1
                     # Convert hex to ASCII char
                     local byte_val=$((16#${hex_bytes:$p:2}))
                     if [[ $byte_val -ge 48 && $byte_val -le 57 ]]; then
@@ -618,17 +621,35 @@ compute_info_hash() {
                     p=$((p + 2))
                 done
                 p=$((p + 2))  # skip ':'
-                local str_len=$((num_str))
-                echo $((p + str_len * 2))
+                [[ "$num_str" =~ ^[0-9]{1,9}$ ]] || return 1
+                local str_len=$((10#$num_str))
+                p=$((p + str_len * 2))
+                [[ $p -le ${#hex_bytes} ]] || return 1
+                echo "$p"
                 ;;
             *)
-                error "Unexpected bencode byte at offset $((p/2)): 0x$ch"
+                return 1
                 ;;
         esac
     }
 
-    local end_pos
-    end_pos=$(_skip_bencode_value "$pos")
+    # Walk the top-level dict to its "info" key: searching for the bytes
+    # "4:info" would also find them inside a comment, and hash the wrong part
+    local pos=2 key="" info_start=0 end_pos=0
+    while [[ "${hex_bytes:$pos:2}" != "65" ]]; do
+        end_pos=$(_skip_bencode_value "$pos") || error "Torrent file is damaged or incomplete"
+        key="${hex_bytes:$pos:$((end_pos - pos))}"
+        pos=$end_pos
+        end_pos=$(_skip_bencode_value "$pos") || error "Torrent file is damaged or incomplete"
+        if [[ "$key" == "343a696e666f" ]]; then  # 4:info
+            info_start=$((pos / 2))
+            break
+        fi
+        pos=$end_pos
+    done
+    if [[ $info_start -eq 0 ]]; then
+        error "No info dict found in torrent file"
+    fi
     local info_end=$((end_pos / 2))
     local info_len=$((info_end - info_start))
 
@@ -914,6 +935,7 @@ send_announce() {
 
     local tmpfile
     tmpfile=$(mktemp)
+    ANNOUNCE_TMPFILE="$tmpfile"
 
     # Extract tracker host for Host header
     local tracker_host
@@ -928,7 +950,10 @@ send_announce() {
     # Client-specific headers; --header "Accept:" removes curl's default Accept: */* header
     # --http1.1: real clients never negotiate HTTP/2 with HTTPS trackers
     # (empty-array expansion guarded for set -u on bash < 4.4)
-    http_code=$(curl --silent --max-time 30 --compressed --http1.1 \
+    # The goodbye must not hold the exit back when the tracker is unreachable
+    local max_time=30
+    [[ "$event" == "stopped" ]] && max_time=10
+    http_code=$(curl --globoff --silent --max-time "$max_time" --compressed --http1.1 \
         ${dns_args[@]+"${dns_args[@]}"} \
         --header "Host: ${tracker_host}" \
         --header "User-Agent: ${user_agent}" \
@@ -962,11 +987,19 @@ parse_tracker_response() {
         return 0
     }
 
+    # A block page, a login page or an empty body also come with HTTP 200
+    if [[ "$content" != d* ]]; then
+        verbose "Not a tracker answer: ${content:0:80}"
+        ANNOUNCE_RESULT="INVALID_ANSWER"
+        return 0
+    fi
+
     # Check for failure reason
     if [[ "$content" =~ 14:failure\ reason([0-9]+): ]]; then
         local reason_len="${BASH_REMATCH[1]}"
         local after="${content#*14:failure reason"${reason_len}":}"
         local reason="${after:0:$reason_len}"
+        reason="${reason//[[:cntrl:]]/}"
         verbose "Tracker failure: $reason"
         ANNOUNCE_RESULT="TRACKER_ERROR:${reason}"
         return 0
@@ -975,10 +1008,14 @@ parse_tracker_response() {
     # Extract interval
     if [[ "$content" =~ 8:intervali([0-9]+)e ]]; then
         ANNOUNCE_INTERVAL="${BASH_REMATCH[1]}"
+        [[ ${#ANNOUNCE_INTERVAL} -le 6 ]] || ANNOUNCE_INTERVAL=999999
+        ANNOUNCE_INTERVAL=$((10#$ANNOUNCE_INTERVAL))
+        [[ $ANNOUNCE_INTERVAL -ge $MIN_ANNOUNCE_INTERVAL ]] || ANNOUNCE_INTERVAL=$MIN_ANNOUNCE_INTERVAL
         verbose "Tracker interval: ${ANNOUNCE_INTERVAL}s"
     fi
 
     ANNOUNCE_RESULT="OK"
+    ANNOUNCE_ACCEPTED=true
 }
 
 # Print the outcome of the last announce on its own line
@@ -1001,8 +1038,8 @@ report_announce_result() {
             check_system_dns
             show_dns_tip
             ;;
-        *)
-            echo "  ${YELLOW}${label}: no announce sent (no tracker URL)${RESET}"
+        INVALID_ANSWER)
+            echo "  ${YELLOW}${label}: the answer is not a tracker's (a block or login page?)${RESET}"
             ;;
     esac
 }
@@ -1139,6 +1176,12 @@ show_final_results() {
         echo "  ${DIM}Torrent size:${RESET}  $(format_size "$download_size")"
     fi
 
+    if [[ "$ANNOUNCE_ACCEPTED" == false ]]; then
+        echo "  ${BOLD}${RED}The tracker never accepted an announce: nothing was reported.${RESET}"
+        echo ""
+        return 0
+    fi
+
     echo "  ${DIM}Reported ratio:${RESET} ${BOLD}${ratio}${RESET}"
 
     local ratio_status
@@ -1173,6 +1216,7 @@ send_stopped_and_exit() {
     verbose "Stopped announce result: ${ANNOUNCE_RESULT:-empty}"
     stop_peer_listener
     show_final_results
+    [[ "$ANNOUNCE_ACCEPTED" == true ]] || exit 1
     exit 0
 }
 
@@ -1207,6 +1251,11 @@ run_announce_loop() {
     fi
     echo ""
 
+    # Send "stopped" on Ctrl+C, kill or terminal close: from the very first
+    # announce, since the tracker may have recorded it already
+    SIMULATION_START=$SECONDS
+    trap 'send_stopped_and_exit' INT TERM HUP
+
     # Send initial "started" announce (left=0 = seeder)
     verbose "Sending started announce (left=$LEFT)..."
     send_announce "started" || true
@@ -1230,13 +1279,9 @@ run_announce_loop() {
         updates_per_sec=1
     fi
 
-    # Send "stopped" on Ctrl+C, kill or terminal close
-    trap 'send_stopped_and_exit' INT TERM HUP
-
     # Hide cursor during loop (terminal only)
     [[ -t 1 ]] && printf '\033[?25l'
 
-    SIMULATION_START=$SECONDS
     LAST_ANNOUNCE_TIME=$SECONDS
 
     local deviation elapsed since_last next_in
@@ -1313,10 +1358,13 @@ parse_arguments() {
                 if ! [[ "$2" =~ ^[0-9]+$ ]]; then
                     error "Speed must be a positive integer"
                 fi
-                if [[ "$2" -eq 0 ]]; then
+                if [[ ${#2} -gt 9 ]]; then
+                    error "Speed is too high"
+                fi
+                UPLOAD_SPEED=$((10#$2))
+                if [[ "$UPLOAD_SPEED" -eq 0 ]]; then
                     error "Speed cannot be 0"
                 fi
-                UPLOAD_SPEED="$2"
                 shift 2
                 ;;
             --dry-run)
@@ -1372,6 +1420,12 @@ main() {
         echo "  ${DIM}DRY-RUN MODE -- No announce sent${RESET}"
         exit 0
     fi
+
+    case "$TORRENT_TRACKER" in
+        http://*|https://*) ;;
+        "") error "This torrent has no tracker URL: there is nothing to announce to" ;;
+        *)  error "Unsupported tracker: ${TORRENT_TRACKER%%://*}:// (only http and https)" ;;
+    esac
 
     run_announce_loop
 }

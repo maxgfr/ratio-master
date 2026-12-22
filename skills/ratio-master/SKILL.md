@@ -13,7 +13,7 @@ until stopped and sends `event=stopped` on exit.
 
 ```bash
 brew install maxgfr/tap/ratio-master      # provides `ratio-master`
-# or from a clone: ./ratio-master.sh (bash 4+, curl, shasum or openssl; nc optional)
+# or from a clone: ./ratio-master.sh (bash 3.2+, curl, shasum or openssl; nc optional)
 ```
 
 ## Workflow
@@ -31,8 +31,11 @@ brew install maxgfr/tap/ratio-master      # provides `ratio-master`
    - `network error`: the tracker is unreachable. If the script then says
      `It doesn't work: your DNS resolves <host> to 127.0.0.1` (or `could not resolve`), the
      ISP's DNS blocks the tracker. Rerun with `--dns cloudflare`.
+   - `the answer is not a tracker's`: something else answered (an ISP block page, a login page).
+     Check the tracker URL in a browser, then try `--dns cloudflare`.
 4. **Stop cleanly**: Ctrl+C, or `kill -TERM <pid>`. Never `kill -9`: that skips the `stopped`
-   announce and leaves a ghost peer on the tracker.
+   announce and leaves a ghost peer on the tracker. Exit code 1 with `nothing was reported` means
+   the tracker never accepted an announce.
 
 ## Options
 

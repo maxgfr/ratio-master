@@ -452,6 +452,133 @@ run_briefly() {
 }
 
 ################################################################################
+# DAMAGED OR HOSTILE TORRENTS, STAND-IN TRACKER
+################################################################################
+
+# make_torrent <file> <tracker> <comment> — a small torrent, info dict constant
+make_torrent() {
+    local LC_ALL=C
+    printf 'd8:announce%d:%s7:comment%d:%s4:info%se' \
+        "${#2}" "$2" "${#3}" "$3" \
+        'd6:lengthi1048576e4:name8:file.bin12:piece lengthi262144e6:pieces20:AAAAAAAAAAAAAAAAAAAAe' > "$1"
+}
+
+# fake_curl <body> — every announce gets <body> with HTTP 200, and is counted
+fake_curl() {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/announces"
+out="" prev=""
+for a in "$@"; do [[ "$prev" == "--output" ]] && out="$a"; prev="$a"; done
+[[ -n "${FAKE_SLOW:-}" ]] && sleep "$FAKE_SLOW"
+cat "$FAKE_DIR/body" > "${out:-/dev/null}"
+printf 200
+FAKE
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+    printf '%s' "$1" > "$BATS_TEST_TMPDIR/body"
+    export FAKE_DIR="$BATS_TEST_TMPDIR" PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+# start_and_stop <signal> <seconds> <args...> — sets status and output;
+# 124 when the script is still there 5 seconds after the signal
+start_and_stop() {
+    local sig="$1" after="$2" pid i
+    shift 2
+    perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$SCRIPT" --no-color "$@" > "$BATS_TEST_TMPDIR/out" 2>&1 &
+    pid=$!
+    sleep "$after"
+    kill -"$sig" "$pid" 2>/dev/null || true
+    status=124
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            status=0
+            wait "$pid" || status=$?
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$status" -eq 124 ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+    output=$(cat "$BATS_TEST_TMPDIR/out")
+}
+
+@test "a cut torrent is refused instead of looping forever" {
+    make_torrent "$BATS_TEST_TMPDIR/ok.torrent" http://tracker.invalid/announce hi
+    head -c 150 "$BATS_TEST_TMPDIR/ok.torrent" > "$BATS_TEST_TMPDIR/cut.torrent"
+    start_and_stop CONT 1 --dry-run "$BATS_TEST_TMPDIR/cut.torrent"
+    pkill -KILL -f "$BATS_TEST_TMPDIR/cut.torrent" || true
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"damaged or incomplete"* ]]
+}
+
+@test "a line break in the comment cannot replace the tracker" {
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce $'hi\nTRACKER=http://evil.invalid/'
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Tracker:       http://tracker.invalid/announce"* ]]
+}
+
+@test "escape sequences in a torrent do not reach the terminal" {
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce $'a\033]0;title\007b'
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/t.torrent"
+    [[ "$output" != *$'\033'* ]]
+}
+
+@test "info_hash ignores the text 4:info inside a comment" {
+    make_torrent "$BATS_TEST_TMPDIR/a.torrent" http://tracker.invalid/announce hi
+    make_torrent "$BATS_TEST_TMPDIR/b.torrent" http://tracker.invalid/announce "see 4:info here"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/a.torrent"
+    local expected
+    expected=$(grep info_hash <<< "$output")
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/b.torrent"
+    [ "$(grep info_hash <<< "$output")" = "$expected" ]
+}
+
+@test "a tracker that is not http(s) is refused instead of pretending" {
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" udp://tracker.invalid:1337/announce hi
+    start_and_stop TERM 2 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Unsupported tracker: udp://"* ]]
+}
+
+@test "a web page is not a tracker answer, and nothing accepted exits 1" {
+    fake_curl '<html>Blocked by your provider</html>'
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    start_and_stop TERM 2 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"responded OK"* ]]
+    [[ "$output" == *"nothing was reported"* ]]
+    [[ "$output" != *"Reported ratio"* ]]
+}
+
+@test "an interval of 0 does not flood the tracker" {
+    fake_curl 'd8:intervali0e5:peers0:e'
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    start_and_stop TERM 3 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    # started and stopped, nothing in between
+    [ "$(wc -l < "$BATS_TEST_TMPDIR/announces")" -eq 2 ]
+}
+
+@test "stopping during the first announce stops, and says so to the tracker" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    export FAKE_SLOW=2
+    make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
+    start_and_stop INT 1 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -ne 124 ]
+    grep -q "event=stopped" "$BATS_TEST_TMPDIR/announces"
+}
+
+@test "--speed accepts a leading zero and refuses an absurd value" {
+    run "$SCRIPT" --dry-run --no-color --speed 08 "$FIXTURES/simple.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"8 KB/s"* ]]
+    [[ "$output" != *"08 KB/s"* ]]
+    run "$SCRIPT" --speed 99999999999999999999 "$FIXTURES/simple.torrent"
+    [ "$status" -eq 1 ]
+}
+
+################################################################################
 # BANNER
 ################################################################################
 
