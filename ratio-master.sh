@@ -1374,31 +1374,24 @@ run_announce_loop() {
         sleep_interval=0.1
     fi
 
-    local updates_per_sec
-    if [[ "$sleep_interval" == "0.1" ]]; then
-        updates_per_sec=10
-    else
-        updates_per_sec=1
-    fi
-
     # Hide cursor during loop (terminal only)
     [[ -t 1 ]] && printf '\033[?25l'
 
     LAST_ANNOUNCE_TIME=$SECONDS
 
     local deviation elapsed since_last next_in
-    local current_speed_kb chunk_size
+    local counted=0 # seconds already in UPLOADED
 
     while true; do
-        # Randomize upload speed ±30%
-        deviation=$(( (RANDOM % 601) - 300 ))
-        current_speed_kb=$(( UPLOAD_SPEED * (1000 + deviation) / 1000 ))
-        [[ $current_speed_kb -lt 1 ]] && current_speed_kb=1
-        chunk_size=$(( (current_speed_kb * 1024) / updates_per_sec ))
-        [[ $chunk_size -lt 1 ]] && chunk_size=1
-
-        UPLOADED=$((UPLOADED + chunk_size))
+        # Count the seconds that really passed, not the turns of this loop: a
+        # turn lasts longer than its sleep, and an announce can take a while
         elapsed=$((SECONDS - SIMULATION_START))
+        if [[ $elapsed -gt $counted ]]; then
+            # Randomize upload speed ±30%
+            deviation=$(( (RANDOM % 601) - 300 ))
+            UPLOADED=$((UPLOADED + (elapsed - counted) * UPLOAD_SPEED * 1024 * (1000 + deviation) / 1000))
+            counted=$elapsed
+        fi
         since_last=$((SECONDS - LAST_ANNOUNCE_TIME))
         next_in=$((ANNOUNCE_INTERVAL - since_last))
         [[ $next_in -lt 0 ]] && next_in=0

@@ -696,6 +696,20 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [[ "$output" == *"Reported ratio: $((sent / 1024)).00"* ]]
 }
 
+@test "the reported upload follows the clock, not the turns of the loop" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    # A slow machine: each turn of the loop lasts five times its pause
+    printf '#!/bin/sh\n[ "$1" = 0.1 ] && set -- 0.5\nexec /bin/sleep "$@"\n' > "$BATS_TEST_TMPDIR/bin/sleep"
+    chmod +x "$BATS_TEST_TMPDIR/bin/sleep"
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER" "$INFO"
+    announce_and_stop TERM 4 --speed 1000 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    local sent
+    sent=$(sed -n 's/.*uploaded=\([0-9]*\)&.*event=stopped.*/\1/p' "$BATS_TEST_TMPDIR/announces" | tail -1)
+    # Three whole seconds at least, at 70 % of the speed at least
+    [ "$sent" -ge $((3 * 700 * 1024 - 16384)) ]
+}
+
 @test "an interrupted request leaves no file behind" {
     fake_curl 'd8:intervali1800e5:peers0:e'
     make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
