@@ -74,6 +74,7 @@ TORRENT_TRACKER=""
 TORRENT_COMMENT=""
 INFO_START=0              # offset and length of the info dict in the file
 INFO_LENGTH=0
+INFO_V2_ONLY=false        # true without the hashes of the v1 format (BEP 52)
 TRACKER_SHOWN=""          # tracker URL with its passkey hidden, for display
 TRACKER_SECRETS=()        # the parts hidden
 
@@ -404,7 +405,7 @@ check_dependencies() {
         missing+=("curl")
     fi
 
-    # Need either shasum or openssl for SHA1
+    # Need either shasum or openssl for the info_hash
     if ! command -v shasum &>/dev/null && ! command -v openssl &>/dev/null; then
         missing+=("shasum or openssl")
     fi
@@ -706,6 +707,7 @@ parse_torrent() {
     if [[ $((pieces % 20)) -ne 0 ]] || [[ $pieces -eq 0 && -z "$tree" ]]; then
         error "Torrent file is damaged: its info dict has no piece hashes"
     fi
+    [[ $pieces -ne 0 ]] || INFO_V2_ONLY=true
     TORRENT_SIZE="${single:-${files:-${tree:-0}}}"
 
     # Default value if empty
@@ -745,29 +747,31 @@ compute_info_hash() {
     local info_start=$INFO_START info_len=$INFO_LENGTH
     verbose "Computing info_hash (info dict: offset=$info_start length=$info_len)"
 
-    # Extract info dict bytes and compute SHA1
-    local sha1_hex
+    # Extract info dict bytes and hash them: SHA1, or for a v2-only torrent the
+    # first 20 bytes of the SHA-256 (what trackers and peers know it by, BEP 52)
+    local algorithm=1 hash_hex
+    [[ "$INFO_V2_ONLY" == false ]] || algorithm=256
     if command -v shasum &>/dev/null; then
-        sha1_hex=$(dd if="$torrent_file" bs=1 skip="$info_start" count="$info_len" 2>/dev/null | shasum -a 1 | cut -d' ' -f1)
+        hash_hex=$(dd if="$torrent_file" bs=1 skip="$info_start" count="$info_len" 2>/dev/null | shasum -a "$algorithm" | cut -c1-40)
     else
-        sha1_hex=$(dd if="$torrent_file" bs=1 skip="$info_start" count="$info_len" 2>/dev/null | openssl dgst -sha1 -r | cut -d' ' -f1)
+        hash_hex=$(dd if="$torrent_file" bs=1 skip="$info_start" count="$info_len" 2>/dev/null | openssl dgst "-sha${algorithm}" -r | cut -c1-40)
     fi
 
-    INFO_HASH_HEX="$sha1_hex"
+    INFO_HASH_HEX="$hash_hex"
 
     # URL-encode like uTorrent: alphanumeric bytes stay as ASCII chars,
     # everything else is percent-encoded (%xx lowercase)
     INFO_HASH=""
     local i byte_val
-    for (( i=0; i<${#sha1_hex}; i+=2 )); do
-        byte_val=$((16#${sha1_hex:$i:2}))
+    for (( i=0; i<${#hash_hex}; i+=2 )); do
+        byte_val=$((16#${hash_hex:$i:2}))
         if (( (byte_val >= 48 && byte_val <= 57) ||
               (byte_val >= 65 && byte_val <= 90) ||
               (byte_val >= 97 && byte_val <= 122) )); then
             # ASCII letter or digit — keep as-is
             INFO_HASH+=$(printf '%b' "\\$(printf '%03o' "$byte_val")")
         else
-            INFO_HASH+="%${sha1_hex:$i:2}"
+            INFO_HASH+="%${hash_hex:$i:2}"
         fi
     done
 

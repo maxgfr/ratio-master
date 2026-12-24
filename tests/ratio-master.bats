@@ -597,6 +597,23 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [[ "$output" == *"Size:          1 KB"$'\n'* ]]
 }
 
+# BEP 52: "For meta version 2 SHA2-256 is used", and the tracker is sent "the
+# 20byte truncated infohash"; a hybrid torrent is still known by its v1 hash
+@test "a v2 torrent is known by its truncated SHA-256, a hybrid one by its SHA1" {
+    local tree='9:file treed1:ad0:d6:lengthi1024e11:pieces root32:RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRReee'
+    local v2="d${tree}12:meta versioni2e4:name1:a12:piece lengthi16384ee"
+    torrent "$BATS_TEST_TMPDIR/v2.torrent" "$TRACKER" "$v2"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/v2.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$(printf '%s' "$v2" | openssl dgst -sha256 -r | head -c 40)"$'\n'* ]]
+
+    local hybrid="d${tree}6:lengthi1024e12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAe"
+    torrent "$BATS_TEST_TMPDIR/hybrid.torrent" "$TRACKER" "$hybrid"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/hybrid.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$(printf '%s' "$hybrid" | openssl dgst -sha1 -r | head -c 40)"$'\n'* ]]
+}
+
 @test "a torrent that is not whole or not one is refused, dry run or not" {
     fake_curl 'd8:intervali1800e5:peers0:e'
     local t="$BATS_TEST_TMPDIR/t.torrent" i=0 case

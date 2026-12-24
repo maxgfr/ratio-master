@@ -76,7 +76,7 @@ npx skills add maxgfr/ratio-master
 
 - **bash** 3.2+ (the one macOS ships works)
 - **curl** (for HTTP requests to tracker; 7.62+ for `--dns`)
-- **shasum** or **openssl** (for SHA1 computation of info_hash)
+- **shasum** or **openssl** (for SHA1 or SHA-256 computation of info_hash)
 - **awk** (included on all Unix systems)
 
 ## Usage
@@ -188,7 +188,7 @@ Tips for maintaining a good ratio on private trackers:
 ## How It Works
 
 1. **Parse torrent file** - Extract tracker URL, torrent name, size, pieces
-2. **Compute info_hash** - Bencode parser in shell and awk + SHA1 (via `shasum` or `openssl`)
+2. **Compute info_hash** - Bencode parser in shell and awk + SHA1, or truncated SHA-256 for a v2-only torrent (via `shasum` or `openssl`)
 3. **Generate peer_id** - Client-specific peer ID (e.g. `-qB4620-` for qBittorrent, `-UT3320-` for uTorrent)
 4. **Send `started` announce** - Initial HTTP request with `event=started`
 5. **Increment upload counter** - Simulate upload at specified speed
