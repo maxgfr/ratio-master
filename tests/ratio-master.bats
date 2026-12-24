@@ -614,6 +614,15 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [[ "$output" == *"$(printf '%s' "$hybrid" | openssl dgst -sha1 -r | head -c 40)"$'\n'* ]]
 }
 
+@test "each file of a v2 torrent begins on a piece of its own" {
+    local root='11:pieces root32:RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR'
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER" \
+        "d9:file treed1:ad0:d6:lengthi1e${root}ee1:bd0:d6:lengthi16385e${root}ee1:cd0:d6:lengthi0eeee12:meta versioni2e4:name1:d12:piece lengthi16384ee"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Pieces:        3 (16 KB/piece)"* ]]
+}
+
 @test "a torrent that is not whole or not one is refused, dry run or not" {
     fake_curl 'd8:intervali1800e5:peers0:e'
     local t="$BATS_TEST_TMPDIR/t.torrent" i=0 case

@@ -677,7 +677,7 @@ parse_torrent() {
     # The first value counts where a key is there twice. Line breaks and escape
     # sequences are already out of the texts: they come from whoever made the
     # torrent, and are shown on the terminal.
-    local field value single="" files="" tree="" pieces=0
+    local field value single="" files="" tree="" tree_sizes=() pieces=0
     while IFS='=' read -r field value; do
         # A size of more than 15 digits is no size, and would overflow the sum
         case "$field" in
@@ -692,7 +692,7 @@ parse_torrent() {
             info/pieces)         pieces="${value#n}" ;;
             info/length)         [[ -n "$single" ]] || single=$((10#${value#i})) ;;
             info/files/*)        files=$((${files:-0} + 10#${value#i})) ;;
-            "info/file tree/"*)  tree=$((${tree:-0} + 10#${value#i})) ;;
+            "info/file tree/"*)  tree=$((${tree:-0} + 10#${value#i})); tree_sizes+=("$((10#${value#i}))") ;;
             "info/piece length") [[ -n "$TORRENT_PIECE_LENGTH" ]] || TORRENT_PIECE_LENGTH=$((10#${value#i})) ;;
         esac
     done <<< "$parsed"
@@ -719,6 +719,13 @@ parse_torrent() {
     # Calculate number of pieces
     if [[ "$TORRENT_SIZE" =~ ^[0-9]+$ && "$TORRENT_SIZE" -gt 0 ]]; then
         TORRENT_PIECES=$(( (TORRENT_SIZE + TORRENT_PIECE_LENGTH - 1) / TORRENT_PIECE_LENGTH ))
+        # In the v2 format each file begins on a piece of its own (BEP 52)
+        if [[ "$INFO_V2_ONLY" == true ]]; then
+            TORRENT_PIECES=0
+            for value in "${tree_sizes[@]}"; do
+                TORRENT_PIECES=$(( TORRENT_PIECES + (value + TORRENT_PIECE_LENGTH - 1) / TORRENT_PIECE_LENGTH ))
+            done
+        fi
     else
         TORRENT_SIZE="0"
         TORRENT_PIECES="?"
