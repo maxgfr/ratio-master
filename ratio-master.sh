@@ -32,6 +32,7 @@ readonly DEFAULT_SPEED=512                          # 512 KB/s
 TORRENT_FILE=""
 UPLOAD_SPEED=$DEFAULT_SPEED
 UPLOADED=0
+UPLOADED_SECONDS=0        # seconds of the simulation already in UPLOADED
 DOWNLOADED=0
 SIMULATION_START=0
 DRY_RUN=false
@@ -1327,10 +1328,23 @@ show_final_results() {
     echo ""
 }
 
+# Count the seconds that really passed, not the turns of the loop: a turn lasts
+# longer than its sleep, and an announce can take a while
+count_upload() {
+    local elapsed=$((SECONDS - SIMULATION_START))
+    [[ $elapsed -gt $UPLOADED_SECONDS ]] || return 0
+    # Randomize upload speed ±30%
+    local deviation=$(( (RANDOM % 601) - 300 ))
+    # In one go: a signal in between would have the same seconds counted twice
+    : $((UPLOADED += (elapsed - UPLOADED_SECONDS) * UPLOAD_SPEED * 1024 * (1000 + deviation) / 1000, UPLOADED_SECONDS = elapsed))
+}
+
 send_stopped_and_exit() {
     verbose "Sending stopped announce..."
     # Ignore further signals while the stopped announce is in flight
     trap '' INT TERM HUP
+    # The seconds of an announce in progress are not counted yet
+    count_upload
     send_announce "stopped" || true
     echo ""
     report_announce_result "Stopped"
@@ -1353,6 +1367,7 @@ run_announce_loop() {
     # session; reporting the full size would be counted as download by the tracker
     DOWNLOADED=0
     UPLOADED=0
+    UPLOADED_SECONDS=0
     LEFT=0
 
     # Start peer listener (BT handshake responder on announced port)
@@ -1393,19 +1408,11 @@ run_announce_loop() {
 
     LAST_ANNOUNCE_TIME=$SECONDS
 
-    local deviation elapsed since_last next_in
-    local counted=0 # seconds already in UPLOADED
+    local elapsed since_last next_in
 
     while true; do
-        # Count the seconds that really passed, not the turns of this loop: a
-        # turn lasts longer than its sleep, and an announce can take a while
+        count_upload
         elapsed=$((SECONDS - SIMULATION_START))
-        if [[ $elapsed -gt $counted ]]; then
-            # Randomize upload speed ±30%
-            deviation=$(( (RANDOM % 601) - 300 ))
-            UPLOADED=$((UPLOADED + (elapsed - counted) * UPLOAD_SPEED * 1024 * (1000 + deviation) / 1000))
-            counted=$elapsed
-        fi
         since_last=$((SECONDS - LAST_ANNOUNCE_TIME))
         next_in=$((ANNOUNCE_INTERVAL - since_last))
         [[ $next_in -lt 0 ]] && next_in=0

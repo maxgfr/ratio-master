@@ -746,6 +746,18 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [ "$sent" -ge $((3 * 700 * 1024 - 16384)) ]
 }
 
+@test "an upload interrupted during an announce counts up to the signal" {
+    fake_curl 'd8:intervali1800e5:peers0:e'
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER" "$INFO"
+    FAKE_SLOW=3 announce_and_stop TERM 2 --speed 1000 "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    local sent
+    sent=$(sed -n 's/.*uploaded=\([0-9]*\)&.*event=stopped.*/\1/p' "$BATS_TEST_TMPDIR/announces" | tail -1)
+    # Bash takes the signal once the request is over: two whole seconds at
+    # least, at 70 % of the speed at least
+    [ "$sent" -ge $((2 * 700 * 1024 - 16384)) ]
+}
+
 @test "an interrupted request leaves no file behind" {
     fake_curl 'd8:intervali1800e5:peers0:e'
     make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
