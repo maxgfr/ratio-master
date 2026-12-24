@@ -1092,7 +1092,9 @@ parse_tracker_response() {
         case "$field" in
             "failure reason")          [[ "$value" != s* ]] || { printf -v reason '%b' "${value#s}"; reason="${reason:-no reason given}"; } ;;
             interval)                  [[ ! "$value" =~ ^i[0-9]+$ ]] || { interval="${value#i}"; known=true; } ;;
-            complete|peers|"peers/*"*|peers6) known=true ;;
+            complete)                  [[ ! "$value" =~ ^i[0-9]+$ ]] || known=true ;;
+            peers|peers6)              [[ "$value" != s* ]] || known=true ;;
+            "peers/*"*)                known=true ;;
             invalid|trailing)          known=false; reason=""; break ;;
         esac
     done <<< "$fields"

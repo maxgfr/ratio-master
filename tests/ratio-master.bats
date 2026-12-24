@@ -684,7 +684,7 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
 @test "an answer that only begins like a tracker's is not accepted" {
     make_torrent "$BATS_TEST_TMPDIR/t.torrent" http://tracker.invalid/announce hi
     local body
-    for body in 'denied' 'de' 'd8:intervali1800e5:peers0:' 'd8:intervali1800e5:peers0:e<html>' 'd5:hello5:worlde' ''; do
+    for body in 'denied' 'de' 'd8:intervali1800e5:peers0:' 'd8:intervali1800e5:peers0:e<html>' 'd5:hello5:worlde' 'd8:complete6:deniede' 'd5:peersi1ee' ''; do
         fake_curl "$body"
         announce_and_stop TERM 1 "$BATS_TEST_TMPDIR/t.torrent"
         echo "body: $body"; echo "$output"
