@@ -785,6 +785,17 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [ "$status" -eq 1 ]
 }
 
+@test "the release hook fails when it could not write the version" {
+    cd "$BATS_TEST_TMPDIR"
+    run bash "$BATS_TEST_DIRNAME/../.version-hook.sh" 9.9.9
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"Updated"* ]]
+    cp "$SCRIPT" .
+    run bash "$BATS_TEST_DIRNAME/../.version-hook.sh" 9.9.9
+    [ "$status" -eq 0 ]
+    grep -q '^readonly VERSION="9.9.9"$' ratio-master.sh
+}
+
 ################################################################################
 # BANNER
 ################################################################################
