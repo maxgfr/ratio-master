@@ -587,6 +587,16 @@ TRACKER='8:announce31:http://tracker.invalid/announce'
     [[ "$output" == *"Size:          1 KB"$'\n'* ]]
 }
 
+@test "a file name with = in it does not break a hybrid or v2 torrent" {
+    local root='11:pieces root32:RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR'
+    torrent "$BATS_TEST_TMPDIR/t.torrent" "$TRACKER" \
+        "d9:file treed3:a=bd0:d6:lengthi1024e${root}eee6:lengthi1024e12:meta versioni2e4:name3:a=b12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAe"
+    run "$SCRIPT" --dry-run --no-color "$BATS_TEST_TMPDIR/t.torrent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Name:          a=b"$'\n'* ]]
+    [[ "$output" == *"Size:          1 KB"$'\n'* ]]
+}
+
 @test "a torrent that is not whole or not one is refused, dry run or not" {
     fake_curl 'd8:intervali1800e5:peers0:e'
     local t="$BATS_TEST_TMPDIR/t.torrent" i=0 case

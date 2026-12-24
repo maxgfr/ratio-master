@@ -590,8 +590,9 @@ read_bencode() {
                     if (c != 10 && c != 13 && c != 32) trailing = 1
                 } else if (state == "string") {
                     if (reading_key) {
-                        # Printable, and no "/" or "*": a key cannot pass for a path
-                        if (length(text) < 256) text = text ((c >= 32 && c < 127 && c != 47 && c != 42) ? sprintf("%c", c) : "?")
+                        # Printable, and no "/", "*" or "=": a key cannot pass for
+                        # a path, nor for the end of one
+                        if (length(text) < 256) text = text ((c >= 32 && c < 127 && c != 47 && c != 42 && c != 61) ? sprintf("%c", c) : "?")
                     } else if (capture && c >= 32 && c != 127) {
                         text = text sprintf("\\0%03o", c)
                     }
